@@ -1172,7 +1172,8 @@ async function genPushSharedChange(mutator) {
     try {
       const d = await genJson('/media');
       const list = Array.isArray(d.items) ? d.items : [];
-      const next = (list.length && mutator) ? mutator(JSON.parse(JSON.stringify(list))) : JSON.parse(JSON.stringify(mediaList));
+      // 今の中継方式と同じ: 保存済みの版がある（version≥1）なら、空の一覧でも今回の操作だけを適用する。未保存（version 0）か全置換（mutator なし）だけ手元の一覧を送る
+      const next = ((d.version || 0) > 0 && mutator) ? mutator(JSON.parse(JSON.stringify(list))) : JSON.parse(JSON.stringify(mediaList));
       const res = await genFetch('/media', { method: 'PUT', json: { baseVersion: d.version || 0, items: next, message: `媒体データを更新 (${new Date().toLocaleString('ja-JP')})` } });
       if (res.status === 409) { lastErr = new Error('同時更新のため再試行'); continue; }
       let out = {};
