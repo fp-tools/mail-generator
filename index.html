@@ -4,6 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Mail Generator</title>
+<!-- 会社メールでのログイン（gen.click-isadmcp.com の mail-gen）のときだけ存在する設定。GitHub Pages では読み込めず、従来どおり動く -->
+<script src="gen-config.js"></script>
 <style>
 *{margin:0;padding:0;box-sizing:border-box}
 body{font-family:"Hiragino Kaku Gothic ProN","Meiryo",sans-serif;font-size:15px;color:#222;background:#f5f6fa;min-height:100vh}
@@ -1029,7 +1031,262 @@ function csvToMedia(text) {
   });
 }
 
+// ========== 会社メールでのログイン（Cloudflare Access）。docs/gen-auth.md 3.3 ==========
+// gen.click-isadmcp.com（Worker mail-gen）で配信したときだけ gen-config.js が window.GEN_AUTH を設定する。
+// GitHub Pages など gen-config.js が無い環境では GEN_ACCESS=false で、今までどおり（中継 Worker・発行パスワード・編集パスワード）。
+const GEN_AUTH = (typeof window !== 'undefined' && window.GEN_AUTH) || null;
+const GEN_ACCESS = !!(GEN_AUTH && GEN_AUTH.mode === 'access');
+const GEN_API = (GEN_AUTH && GEN_AUTH.apiBase) || '/api';
+const GEN_DRAFT_KEY = 'mailgen_relogin_draft_v1';
+let genMe = null;
+let genMediaVersion = 0;
+let genMasters = null; // 受付中の媒体マスタ（発行画面の候補）
+
+async function genFetch(path, opts = {}) {
+  const headers = { 'X-Requested-With': 'XMLHttpRequest', 'X-CC-CSRF': '1', ...(opts.headers || {}) };
+  if (opts.json !== undefined) headers['Content-Type'] = 'application/json';
+  let res;
+  try {
+    res = await fetch(GEN_API + path, { method: opts.method || 'GET', credentials: 'same-origin', cache: 'no-store', headers, body: opts.json !== undefined ? JSON.stringify(opts.json) : opts.body });
+  } catch (e) {
+    const er = new Error('接続できませんでした。通信状況を確認して、もう一度お試しください。');
+    er.network = true;
+    throw er;
+  }
+  if (res.status === 401 || res.status === 403) {
+    let code = '';
+    try { code = ((await res.clone().json()).error || {}).code || ''; } catch (e) {}
+    if (res.status === 401 || code === 'ACCESS_REQUIRED') {
+      genSessionExpired();
+      const er = new Error('ログインの有効期限が切れました。入力内容は保存されています。ページを再読み込みしてください。');
+      er.session = true; er.status = res.status;
+      throw er;
+    }
+  }
+  return res;
+}
+async function genJson(path, opts) {
+  const res = await genFetch(path, opts);
+  let data = {};
+  try { data = await res.json(); } catch (e) {}
+  if (!res.ok) {
+    const err = (data && data.error) || {};
+    const er = new Error(err.message || `エラーが発生しました（${res.status}）`);
+    er.status = res.status; er.code = err.code || ''; er.details = err.details || null;
+    throw er;
+  }
+  return data;
+}
+/** 入力中の本文を退避（セッション切れ・［今すぐ延長］の前） */
+function genSaveDraft() {
+  try {
+    const d = { at: Date.now(), body: ($('bodyText') && $('bodyText').value) || '', subject: ($('subjectInput') && $('subjectInput').value) || '', ga: ($('gaText') && $('gaText').value) || '' };
+    if (d.body || d.subject || d.ga) localStorage.setItem(GEN_DRAFT_KEY, JSON.stringify(d));
+  } catch (e) {}
+}
+function genRestoreDraft() {
+  let d = null;
+  try { d = JSON.parse(localStorage.getItem(GEN_DRAFT_KEY) || 'null'); localStorage.removeItem(GEN_DRAFT_KEY); } catch (e) {}
+  if (!d || Date.now() - d.at > 7 * 86400e3) return false;
+  const put = (id, v) => { const x = $(id); if (x && v && !x.value) { x.value = v; x.dispatchEvent(new Event('input', { bubbles: true })); } };
+  put('bodyText', d.body); put('subjectInput', d.subject); put('gaText', d.ga);
+  toast('ログインし直す前に入力していた内容を復元しました', 4000);
+  return true;
+}
+function genSessionExpired() {
+  genSaveDraft();
+  if (document.getElementById('genSessionBar')) return;
+  const bar = document.createElement('div');
+  bar.id = 'genSessionBar';
+  bar.setAttribute('role', 'alert');
+  bar.style.cssText = 'position:fixed;left:0;right:0;top:0;z-index:10000;background:#b00020;color:#fff;padding:10px 16px;font-weight:600';
+  bar.innerHTML = 'ログインの有効期限が切れました。入力内容は保存されています。 <button type="button" style="margin-left:8px">再読み込み</button>';
+  bar.querySelector('button').onclick = () => location.reload();
+  document.body.appendChild(bar);
+}
+function genRelogin() {
+  genSaveDraft();
+  location.href = '/relogin.html?return=' + encodeURIComponent('/');
+}
+function genBlock(title, msg, ccOrigin) {
+  document.body.innerHTML = `<div style="max-width:520px;margin:80px auto;background:#fff;border-radius:12px;box-shadow:0 2px 12px rgba(0,0,0,.1);padding:24px 28px;font-family:system-ui,sans-serif">
+    <h1 style="font-size:1.2rem">${escHtml(title)}</h1><p>${escHtml(msg)}</p>
+    ${ccOrigin ? `<p><a href="${escHtml(ccOrigin)}/" style="display:inline-block;padding:10px 20px;background:#3b3bb3;color:#fff;border-radius:6px;text-decoration:none">結果管理はこちら</a></p>` : ''}
+    <p style="color:#555;font-size:.88rem">別のアカウントでログインし直す場合は <a href="/cdn-cgi/access/logout">ログアウト</a> してください。</p></div>`;
+}
+function genShowUser(me) {
+  const left = me.sessionExpiresAt ? Date.parse(me.sessionExpiresAt) - Date.now() : null;
+  const days = left == null ? null : Math.max(0, Math.ceil(left / 86400e3));
+  const box = document.createElement('div');
+  box.id = 'genUserBox';
+  box.style.cssText = 'position:fixed;right:12px;top:8px;z-index:900;font-size:12px;background:rgba(255,255,255,.95);border:1px solid #ddd;border-radius:8px;padding:4px 10px;box-shadow:0 1px 4px rgba(0,0,0,.08)';
+  const warn = left != null && left <= 7 * 86400e3;
+  box.innerHTML = `${escHtml(me.displayName)}さん` +
+    (warn ? ` <span style="color:${left <= 86400e3 ? '#b00020' : '#a15c00'};font-weight:700">あと${days}日で再ログインが必要です</span> <button type="button" class="btn-outline btn-sm" id="genReloginBtn">今すぐ延長</button>`
+      : (me.sessionExpiresAt ? ` <span style="color:#666">ログイン期限：${escHtml(new Date(me.sessionExpiresAt).toLocaleDateString('ja-JP', { timeZone: 'Asia/Tokyo', month: '2-digit', day: '2-digit' }))} まで</span>` : '')) +
+    ' <a href="/cdn-cgi/access/logout" style="margin-left:6px">ログアウト</a>';
+  document.body.appendChild(box);
+  const b = document.getElementById('genReloginBtn');
+  if (b) b.onclick = genRelogin;
+}
+/** 起動時: 記憶していたパスワードを消し、本人と権限を確かめる（営業はジェネレータを使えない） */
+async function genAuthInit() {
+  try { localStorage.removeItem(EDIT_PW_KEY); localStorage.removeItem(CC_ISSUE_PW_KEY); sessionStorage.removeItem(CC_TOKEN_KEY); } catch (e) {}
+  let me;
+  try { me = await genJson('/me'); }
+  catch (e) {
+    if (e.session) return false;
+    genBlock('ジェネレータを開けません', e.message, GEN_AUTH && GEN_AUTH.ccOrigin);
+    return false;
+  }
+  genMe = me;
+  if (me.role !== 'ops') {
+    genBlock('この画面は運用担当のみ利用できます', `${me.displayName}さんは営業の権限です。結果管理をご利用ください。`, me.ccOrigin || (GEN_AUTH && GEN_AUTH.ccOrigin));
+    return false;
+  }
+  genShowUser(me);
+  return true;
+}
+
+/** 媒体データ（D1）の取得 */
+async function genLoadMedia() {
+  try {
+    const d = await genJson('/media');
+    genMediaVersion = d.version || 0;
+    if (Array.isArray(d.items) && d.items.length) {
+      saveMedia(d.items);
+      localStorage.setItem(MEDIA_VERSION_KEY, String(d.version));
+      return d.items;
+    }
+  } catch (e) {}
+  const raw = localStorage.getItem(STORAGE_KEY);
+  if (raw) { try { return JSON.parse(raw); } catch (e) {} }
+  const defaults = csvToMedia($('defaultTemplates').textContent);
+  saveMedia(defaults);
+  return defaults;
+}
+/** 媒体データ（D1）の保存。最新を取得 → 今回の操作だけ適用 → 版番号つきで保存、409（他の人が先に保存）なら最大3回やり直す */
+async function genPushSharedChange(mutator) {
+  let lastErr;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const d = await genJson('/media');
+      const list = Array.isArray(d.items) ? d.items : [];
+      const next = (list.length && mutator) ? mutator(JSON.parse(JSON.stringify(list))) : JSON.parse(JSON.stringify(mediaList));
+      const res = await genFetch('/media', { method: 'PUT', json: { baseVersion: d.version || 0, items: next, message: `媒体データを更新 (${new Date().toLocaleString('ja-JP')})` } });
+      if (res.status === 409) { lastErr = new Error('同時更新のため再試行'); continue; }
+      let out = {};
+      try { out = await res.json(); } catch (e) {}
+      if (!res.ok) throw new Error((out.error && out.error.message) || `更新エラー: ${res.status}`);
+      genMediaVersion = out.version;
+      localStorage.setItem(MEDIA_VERSION_KEY, String(out.version));
+      const changed = JSON.stringify(next) !== JSON.stringify(mediaList);
+      saveMedia(next);
+      if (currentMedia) currentMedia = mediaList.find(m => m.id === currentMedia.id) || currentMedia;
+      if (changed) { renderAdminList(); renderSelect(); }
+      ghStatus('', '');
+      return true;
+    } catch (e) {
+      lastErr = e;
+      break;
+    }
+  }
+  const msg = '⚠️ 保存に失敗しました（他の人には反映されていません）: ' + (lastErr ? lastErr.message : '');
+  ghStatus(msg, 'err');
+  toast(msg, 6000);
+  return false;
+}
+
+// ---------- 媒体マスタ（docs/gen-auth.md 6.4。運用のみ） ----------
+async function genLoadMasters(force) {
+  if (!GEN_ACCESS) return [];
+  if (genMasters && !force) return genMasters;
+  try { genMasters = (await genJson('/masters?active=1&rules=1')).items || []; } catch (e) { genMasters = []; }
+  return genMasters;
+}
+/** マスタを選んだとき: 配信数・販売金額（税抜）・仕入価格（税抜）を入れる（onlyEmpty: 空欄だけ） */
+function genApplyMaster(mid, key, onlyEmpty) {
+  const v = ga.mediaInputs[mid] = { ...(ga.mediaInputs[mid] || {}), master: key || '' };
+  const m = (genMasters || []).find(x => x.key === key);
+  if (!m) return v;
+  const set = (f, n) => { if (n == null) return; if (onlyEmpty && v[f]) return; v[f] = String(n); v[f + 'FromMaster'] = true; };
+  set('count', m.deliveryCount);
+  set('cost', m.sellExcl);
+  set('buy', m.buyExcl);
+  if (!onlyEmpty) v.tax = 'excl';
+  return v;
+}
+function genMasterRules(key) {
+  const m = (genMasters || []).find(x => x.key === key);
+  if (!m) return '';
+  const parts = [['掲載NG', m.ngRules], ['原稿規定', m.manuscriptRules], ['注意事項', m.caution], ['配信時間', m.deliveryTime]].filter(([, t]) => t);
+  return parts.map(([k, t]) => `<div class="ga-sub"><b>${escHtml(k)}</b>：${escHtml(String(t).slice(0, 400))}</div>`).join('');
+}
+function genFileB64(file) {
+  return new Promise((ok, ng) => { const r = new FileReader(); r.onload = () => ok(String(r.result).split(',')[1] || ''); r.onerror = ng; r.readAsDataURL(file); });
+}
+/** 媒体マスタの一覧と取り込み（CSV / xlsx。差分確認 → 反映） */
+async function genOpenMasters() {
+  const wrap = document.createElement('div');
+  wrap.className = 'd1-backdrop';
+  wrap.innerHTML = `<div class="d1-dialog" role="dialog" aria-modal="true" aria-labelledby="gmmT" style="max-width:900px;width:95%">
+    <div class="d1-head"><h3 id="gmmT">媒体マスタ（他媒体）</h3><button type="button" class="d1-x" aria-label="閉じる">×</button></div>
+    <div class="d1-body" style="max-height:70vh;overflow:auto">
+      <p class="text-muted">スプレッドシートを「ファイル &gt; ダウンロード &gt; CSV（または xlsx）」で保存して取り込みます。シートから消えた行は削除せず「掲載終了」になります。取引先担当者の個人メール・電話は取り込みません。</p>
+      <div><input type="file" id="gmmFile" accept=".csv,.xlsx,.tsv,.txt"> <button type="button" class="btn-primary btn-sm" id="gmmApply" disabled>反映する</button></div>
+      <div id="gmmPrev" style="margin:8px 0"></div>
+      <div style="margin:8px 0"><input type="search" id="gmmQ" placeholder="媒体名・商品コードで検索"> <label><input type="checkbox" id="gmmActive" checked> 受付中のみ</label></div>
+      <div id="gmmList">読み込み中…</div>
+    </div></div>`;
+  document.body.appendChild(wrap);
+  const q = s => wrap.querySelector(s);
+  const close = () => wrap.remove();
+  q('.d1-x').onclick = close;
+  let payload = null, prev = null;
+  const yen = n => (n == null ? '—' : Number(n).toLocaleString('ja-JP'));
+  async function list() {
+    try {
+      const p = new URLSearchParams({ q: q('#gmmQ').value.trim() });
+      if (q('#gmmActive').checked) p.set('active', '1');
+      const d = await genJson('/masters?' + p);
+      q('#gmmList').innerHTML = d.items.length ? `<table class="ga-table"><thead><tr><th>媒体名＆メニュー</th><th>商品コード</th><th>配信数</th><th>販売(税抜)</th><th>仕入(税抜)</th><th>仕入先</th><th>状態</th></tr></thead><tbody>` +
+        d.items.map(m => `<tr><td>${escHtml(m.label || m.mediaName || '')}</td><td>${escHtml(m.key)}</td><td>${escHtml(m.deliveryCount != null ? yen(m.deliveryCount) : (m.deliveryCountText || '—'))}</td><td>${yen(m.sellExcl)}</td><td>${yen(m.buyExcl)}</td><td>${escHtml(m.supplier || '')}</td><td>${m.ended ? '掲載終了' : escHtml(m.statusText || '')}</td></tr>`).join('') + '</tbody></table>'
+        : '<p class="text-muted">該当する媒体マスタはありません。</p>';
+    } catch (e) { q('#gmmList').textContent = e.message; }
+  }
+  q('#gmmQ').oninput = () => { clearTimeout(q('#gmmQ')._t); q('#gmmQ')._t = setTimeout(list, 300); };
+  q('#gmmActive').onchange = list;
+  q('#gmmFile').onchange = async e => {
+    const f = e.target.files[0];
+    if (!f) return;
+    payload = { filename: f.name, contentBase64: await genFileB64(f) };
+    try { prev = await genJson('/masters/import/preview', { method: 'POST', json: payload }); }
+    catch (er) { q('#gmmPrev').innerHTML = `<div class="gh-status err">${escHtml(er.message)}</div>`; return; }
+    const dd = prev.diff;
+    q('#gmmPrev').innerHTML =
+      (prev.errors.length ? `<div class="gh-status err">エラー ${prev.errors.length}件（この行は取り込みません）<ul>${prev.errors.map(x => `<li>${escHtml(x.message)}</li>`).join('')}</ul></div>` : '') +
+      (prev.warnings.length ? `<details><summary>警告 ${prev.warnings.length}件</summary><ul>${prev.warnings.map(x => `<li>${escHtml(x.message)}</li>`).join('')}</ul></details>` : '') +
+      `<p>追加 ${dd.add.length} / 変更 ${dd.change.length} / 掲載終了（シートから消えた） ${dd.end.length} / 再開 ${dd.reopen.length} / 変化なし ${dd.unchanged}</p>` +
+      (dd.change.length ? `<details><summary>変更の内容</summary><ul>${dd.change.map(c => `<li>${escHtml(c.label || c.key)}: ${c.changes.slice(0, 8).map(x => `${escHtml(x.col)} ${escHtml(String(x.before ?? '—'))} → ${escHtml(String(x.after ?? '—'))}`).join('、')}</li>`).join('')}</ul></details>` : '') +
+      (dd.end.length ? `<details><summary>掲載終了にする媒体</summary><ul>${dd.end.map(c => `<li>${escHtml(c.label || c.key)}</li>`).join('')}</ul></details>` : '');
+    q('#gmmApply').disabled = false;
+    q('#gmmApply').textContent = prev.errors.length ? 'エラー行を除いて取り込む' : '反映する';
+  };
+  q('#gmmApply').onclick = async () => {
+    q('#gmmApply').disabled = true;
+    try {
+      const r = await genJson('/masters/import/apply', { method: 'POST', json: { ...payload, skipErrors: prev.errors.length > 0 } });
+      toast(`取り込みました（追加 ${r.added}・変更 ${r.updated}・掲載終了 ${r.ended}）`, 4000);
+      q('#gmmPrev').innerHTML = '';
+      await genLoadMasters(true);
+      list();
+    } catch (e) { toast(e.message, 6000); q('#gmmApply').disabled = false; }
+  };
+  list();
+}
+
 async function loadMedia() {
+  if (GEN_ACCESS) return genLoadMedia(); // 【追加】D1（/api/media）から取得（docs/gen-auth.md 5.2）
   try {
     const apiUrl = `${WORKER_URL}/repos/${GITHUB_OWNER}/${GITHUB_REPO}/contents/${GITHUB_FILE}`;
     const res = await fetch(apiUrl, {
@@ -2127,6 +2384,7 @@ const SHARED_API = `${WORKER_URL}/repos/${GITHUB_OWNER}/${GITHUB_REPO}/contents/
 const SHARED_HEADERS = { 'Accept': 'application/vnd.github.v3+json', 'Content-Type': 'application/json' };
 
 async function pushSharedChange(mutator) {
+  if (GEN_ACCESS) return genPushSharedChange(mutator); // 【追加】D1 に版番号つきで保存（409 で取り直し）
   let lastErr;
   let pwPrompts = 0;
   for (let attempt = 0; attempt < 3; attempt++) {
@@ -2552,8 +2810,9 @@ function generateHmReserve() {
 
 // ========== 他媒体入稿（クリック計測 click-counter 連携） ==========
 // API仕様: click-counter/API.md。APIのベースURLは次の1行だけを変更する（本番: https://cc.click-isadmcp.com/v1）
-const CC_API_BASE = 'https://cc-app.soga-naoya.workers.dev/v1';
-const CC_ORIGIN = CC_API_BASE.replace(/\/v1\/?$/, '');
+// 【追加】会社メールでのログイン時は同じオリジンの /api/cc/v1（mail-gen → Service Binding → cc-app）。結果管理は cc.click-isadmcp.com
+const CC_API_BASE = GEN_ACCESS ? (GEN_AUTH.ccApiBase || '/api/cc/v1') : 'https://cc-app.soga-naoya.workers.dev/v1';
+const CC_ORIGIN = GEN_ACCESS ? (GEN_AUTH.ccOrigin || '') : CC_API_BASE.replace(/\/v1\/?$/, '');
 const CC_TOKEN_KEY = 'cc_issue_token';            // sessionStorage（発行トークン）
 const CC_ISSUE_PW_KEY = 'cc_issue_pw_v1';         // localStorage（「このブラウザに記憶する」を選んだ場合のみ）
 const CC_LAST_MEDIA_KEY = 'cc_last_media_v1';     // 前回と同じ媒体
@@ -2707,6 +2966,7 @@ function ccSetToken(o) {
 function ccUpdateConn(state) {
   const s = $('gaConnStatus'), b = $('gaConnBtn');
   if (!s) return;
+  if (GEN_ACCESS && state !== 'offline') { s.className = 'ga-conn ok'; s.textContent = '● 発行できます' + (genMe ? `（${genMe.displayName}さん）` : ''); b.style.display = 'none'; return; }
   const t = ccGetToken();
   if (state === 'offline') { s.className = 'ga-conn ng'; s.textContent = '⚠ 接続できません'; b.textContent = '再試行'; b.style.display = ''; return; }
   if (t) {
@@ -2744,6 +3004,7 @@ async function ccLogin(password) {
 }
 let ccTokenPromise = null;
 async function ccEnsureToken(force) {
+  if (GEN_ACCESS) { if (!ga.hintsLoaded) setTimeout(ccLoadRemoteHints, 0); return ''; } // ログイン済みなら発行パスワードは不要（D-3）
   if (!force) { const t = ccGetToken(); if (t) return t.token; }
   if (ccTokenPromise) return ccTokenPromise;
   ccTokenPromise = (async () => {
@@ -2779,17 +3040,27 @@ async function ccEnsureToken(force) {
 }
 async function ccApi(path, opts = {}, retried) {
   const token = await ccEnsureToken();
-  const headers = { ...(opts.headers || {}), Authorization: 'Bearer ' + token };
+  const headers = GEN_ACCESS ? { ...(opts.headers || {}), 'X-Requested-With': 'XMLHttpRequest', 'X-CC-CSRF': '1' } : { ...(opts.headers || {}), Authorization: 'Bearer ' + token };
   if (opts.body && typeof opts.body === 'string') headers['Content-Type'] = 'application/json';
   let res;
   try {
-    res = await ccFetchTimeout(CC_API_BASE + path, { method: opts.method || 'GET', body: opts.body, headers }, opts.timeout || 30000);
+    res = await ccFetchTimeout(CC_API_BASE + path, { method: opts.method || 'GET', body: opts.body, headers, ...(GEN_ACCESS ? { credentials: 'same-origin' } : {}) }, opts.timeout || 30000);
   } catch (e) {
     const er = new Error(e && e.name === 'AbortError' ? '通信がタイムアウトしました。もう一度お試しください。' : '接続できませんでした。通信状況を確認して、もう一度お試しください。');
     er.network = true;
     throw er;
   }
-  if (res.status === 401 && !retried) {
+  if (GEN_ACCESS && (res.status === 401 || res.status === 403)) {
+    let code = '';
+    try { code = ((await res.clone().json()).error || {}).code || ''; } catch (e) {}
+    if (res.status === 401 || code === 'ACCESS_REQUIRED') {
+      genSessionExpired();
+      const er = new Error('ログインの有効期限が切れました。入力内容は保存されています。ページを再読み込みしてください。');
+      er.status = res.status; er.code = 'SESSION_EXPIRED';
+      throw er;
+    }
+  }
+  if (res.status === 401 && !retried && !GEN_ACCESS) {
     ccSetToken(null);
     await ccEnsureToken(true);
     return ccApi(path, opts, true);
@@ -3355,15 +3626,21 @@ function ccRenderMediaTable() {
   const sel = ga.selected.map(id => all.find(m => m.id === id)).filter(Boolean);
   if (!sel.length) { box.innerHTML = '<div class="text-muted" style="padding:8px">媒体を選ぶと、ここで媒体ごとに入力できます。</div>'; return; }
   const common = ccCampCommon();
-  box.innerHTML = `<table class="ga-table ga-mtable"><thead><tr><th>媒体</th><th>媒体社</th><th>出稿日</th><th>時刻</th><th>配信数</th><th>出稿費(円)</th><th>税</th></tr></thead><tbody>` +
+  // 【追加】会社メールでのログイン時: 仕入価格（D-15）と媒体マスタ（6.4）の列
+  const mx = (typeof GEN_ACCESS !== 'undefined' && GEN_ACCESS);
+  box.innerHTML = `<table class="ga-table ga-mtable"><thead><tr><th>媒体</th><th>媒体社</th>${mx ? '<th>媒体マスタ</th>' : ''}<th>出稿日</th><th>時刻</th><th>配信数</th><th>${mx ? '販売金額' : '出稿費'}(円)</th>${mx ? '<th>仕入価格(円)</th>' : ''}<th>税</th></tr></thead><tbody>` +
     sel.map(m => {
+      if (mx && ga.mediaInputs[m.id] === undefined && m.masterKey) genApplyMaster(m.id, m.masterKey, true);
       const v = ga.mediaInputs[m.id] || {};
       const id = escHtml(m.id);
-      return `<tr data-mid="${id}"><td>${escHtml(m.name)}<div class="ga-sub" data-preview="${id}">${escHtml(common + '_' + m.name)}</div></td><td>${escHtml(m.mediaCompany || '—')}</td>
+      const mk = mx ? `<td><select data-f="master" aria-label="${escHtml(m.name)} の媒体マスタ"><option value="">（選ばない）</option>${(genMasters || []).map(x => `<option value="${escHtml(x.key)}" ${v.master === x.key ? 'selected' : ''}>${escHtml(x.label || x.mediaName || x.key)}</option>`).join('')}</select>${v.master ? genMasterRules(v.master) : ''}</td>` : '';
+      const mark = f => (mx && v[f + 'FromMaster'] ? ' title="媒体マスタから入力" style="background:#eef6ff"' : '');
+      return `<tr data-mid="${id}"><td>${escHtml(m.name)}<div class="ga-sub" data-preview="${id}">${escHtml(common + '_' + m.name)}</div></td><td>${escHtml(m.mediaCompany || '—')}</td>${mk}
         <td><input type="date" data-f="date" value="${escHtml(v.date || '')}" aria-label="${escHtml(m.name)} の出稿日（空欄=共通）"></td>
         <td><input type="time" data-f="time" value="${escHtml(v.time || '')}" aria-label="${escHtml(m.name)} の時刻"></td>
-        <td><input type="text" inputmode="numeric" data-f="count" value="${escHtml(v.count || '')}" placeholder="任意" aria-label="${escHtml(m.name)} の配信数"></td>
-        <td><input type="text" inputmode="numeric" data-f="cost" value="${escHtml(v.cost || '')}" placeholder="任意" aria-label="${escHtml(m.name)} の出稿費"></td>
+        <td><input type="text" inputmode="numeric" data-f="count" value="${escHtml(v.count || '')}" placeholder="任意" aria-label="${escHtml(m.name)} の配信数"${mark('count')}></td>
+        <td><input type="text" inputmode="numeric" data-f="cost" value="${escHtml(v.cost || '')}" placeholder="任意" aria-label="${escHtml(m.name)} の出稿費"${mark('cost')}></td>${mx ? `
+        <td><input type="text" inputmode="numeric" data-f="buy" value="${escHtml(v.buy || '')}" placeholder="任意" aria-label="${escHtml(m.name)} の仕入価格"${mark('buy')}></td>` : ''}
         <td><select data-f="tax" aria-label="${escHtml(m.name)} の税区分"><option value="excl" ${v.tax !== 'incl' ? 'selected' : ''}>税抜</option><option value="incl" ${v.tax === 'incl' ? 'selected' : ''}>税込</option></select></td></tr>`;
     }).join('') + '</tbody></table>';
 }
@@ -3588,9 +3865,10 @@ function ccBuildRequest() {
   const prevCamp = id => (ga.result && ga.result.campaigns || []).find(c => String(c.mediaId) === String(id));
   const media = ga.selected.map(id => all.find(m => m.id === id)).filter(Boolean).map(m => {
     const v = ga.mediaInputs[m.id] || {};
-    const count = ccParseIntInput(v.count), cost = ccParseIntInput(v.cost);
+    const count = ccParseIntInput(v.count), cost = ccParseIntInput(v.cost), buy = (typeof GEN_ACCESS !== 'undefined' && GEN_ACCESS) ? ccParseIntInput(v.buy) : null;
     if (Number.isNaN(count)) errors.push(`「${m.name}」の配信数は半角の整数で入力してください`);
     if (Number.isNaN(cost)) errors.push(`「${m.name}」の出稿費は整数（円）で入力してください`);
+    if (Number.isNaN(buy)) errors.push(`「${m.name}」の仕入価格は整数（円）で入力してください`);
     const d = v.date || '';
     const startAt = (d || v.time) ? `${d || date}T${v.time || '00:00'}:00+09:00` : null;
     const pc = prevCamp(m.id);
@@ -3598,6 +3876,8 @@ function ccBuildRequest() {
       mediaId: m.id, mediaName: m.name, mediaCompany: m.mediaCompany || null, mediaCategory: 'agency', mediaKind: gbAgencyKind(m),
       deliveryCount: Number.isNaN(count) ? null : count, costYen: Number.isNaN(cost) ? null : cost, costTax: v.tax === 'incl' ? 'incl' : 'excl',
       startAt, campaignName: (ccCampCommon() + '_' + m.name).slice(0, 200), campaignId: pc ? pc.campaignId : null,
+      // 【追加】仕入価格・媒体マスタ（会社メールでのログイン時のみ。古いサーバは無視する）
+      ...((typeof GEN_ACCESS !== 'undefined' && GEN_ACCESS) ? { buyCostYen: Number.isNaN(buy) ? null : buy, buyCostTax: v.tax === 'incl' ? 'incl' : 'excl', masterKey: v.master || null } : {}),
     };
   });
   const links = ga.links.map(l => {
@@ -4257,6 +4537,8 @@ function gmBuildRequest(it) {
       mediaId: m.id, mediaName: m.name, mediaCompany: m.mediaCompany || null, mediaCategory: 'agency', mediaKind: gbAgencyKind(m),
       deliveryCount: Number.isNaN(count) ? null : count, costYen: Number.isNaN(cost) ? null : cost, costTax: pick('tax') === 'incl' ? 'incl' : 'excl',
       startAt, campaignName: (common + '_' + m.name).slice(0, 200), campaignId: null,
+      // 【追加】仕入価格・媒体マスタ（③の媒体ごとの入力に追従。会社メールでのログイン時のみ）
+      ...((typeof GEN_ACCESS !== 'undefined' && GEN_ACCESS) ? (() => { const b = ccParseIntInput(pick('buy')); if (Number.isNaN(b)) errors.push(`「${m.name}」の仕入価格は整数（円）で入力してください`); return { buyCostYen: Number.isNaN(b) ? null : b, buyCostTax: pick('tax') === 'incl' ? 'incl' : 'excl', masterKey: pick('master') || null }; })() : {}),
     };
   });
   const links = it.links.map(l => {
@@ -5272,7 +5554,9 @@ function ccInitView() {
     const tr = e.target.closest('[data-mid]');
     if (!f || !tr) return;
     ga.mediaInputs[tr.dataset.mid] = { ...(ga.mediaInputs[tr.dataset.mid] || {}), [f]: e.target.value };
-    if (f === 'count' || f === 'cost') {
+    if (f === 'master' && GEN_ACCESS) { genApplyMaster(tr.dataset.mid, e.target.value, false); ccRenderMediaTable(); ccMarkStale(); return; }
+    if (f === 'count' || f === 'cost' || f === 'buy') {
+      delete ga.mediaInputs[tr.dataset.mid][f + 'FromMaster'];
       const n = ccParseIntInput(e.target.value);
       if (Number.isNaN(n)) toast('半角の整数で入力してください（カンマ・全角数字は自動で直します）');
       else { e.target.value = n == null ? '' : String(n); ga.mediaInputs[tr.dataset.mid][f] = e.target.value; }
@@ -5368,7 +5652,14 @@ function copyBmLinkHref(e, a) {
 
 // ========== Init ==========
 async function init() {
+  if (GEN_ACCESS && !(await genAuthInit())) return; // 【追加】本人と権限の確認（営業は使えない）
   mediaList = await loadMedia();
+  if (GEN_ACCESS) {
+    genLoadMasters();
+    const tb = document.querySelector('.admin-toolbar');
+    if (tb) { const mb = document.createElement('button'); mb.className = 'btn-outline'; mb.id = 'genMastersBtn'; mb.textContent = '媒体マスタ（他媒体）'; mb.addEventListener('click', genOpenMasters); tb.appendChild(mb); }
+    setTimeout(genRestoreDraft, 0);
+  }
 
   // 配信機ラジオ（localStorageに最後の選択を保存）— renderSelectの前に確定させる
   try { currentDeliverySystem = localStorage.getItem(DELIVERY_SYSTEM_KEY) || 'MM'; } catch (e) { currentDeliverySystem = 'MM'; }
