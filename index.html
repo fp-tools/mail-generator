@@ -360,8 +360,20 @@ a.btn-nav{text-decoration:none;display:inline-block;border-radius:7px}
 #measureView.gm-dragging .ga-main{outline:3px dashed #4949FF;outline-offset:-6px;background:#f8f8ff}
 #measureView.gm-on [data-preview]{display:none}
 .gm-locked{opacity:.6}
+/* ログイン版: ヘッダーの利用者表示（genShowUser）。長い名前・メールアドレスは省略し、title で全体を表示 */
+.app-header{flex-wrap:wrap;gap:8px 12px}
+.gen-user{display:flex;align-items:center;gap:4px;min-width:0;max-width:100%;margin-left:auto;font-size:12px;color:#222;background:rgba(255,255,255,.95);border-radius:8px;padding:4px 10px;white-space:nowrap}
+.gen-user-name{overflow:hidden;text-overflow:ellipsis;max-width:16em;min-width:0}
+.gen-user-exp{color:#666}
+.gen-user-warn{font-weight:700;white-space:normal}
+.gen-user a{color:#3535cc;margin-left:4px}
+@media (max-width:1100px){ .gen-user-exp{display:none} }
 @media (max-width:640px){
   .app-header{padding:10px 12px}
+  .gen-user{margin-left:0;order:3;flex:1 1 100%;flex-wrap:wrap}
+  .gen-user-name{max-width:calc(100% - 8em);flex:0 1 auto}
+  .gen-user-warn{flex:1 0 100%;order:5}
+  #genReloginBtn{order:6}
   .ga-bar-in{flex-direction:column;align-items:stretch}
   .ga-bar-in button{width:100%;min-height:48px}
 }
@@ -1119,7 +1131,7 @@ function genRelogin() {
   location.href = '/relogin.html?return=' + encodeURIComponent('/');
 }
 function genBlock(title, msg, ccOrigin) {
-  document.body.innerHTML = `<div style="max-width:520px;margin:80px auto;background:#fff;border-radius:12px;box-shadow:0 2px 12px rgba(0,0,0,.1);padding:24px 28px;font-family:system-ui,sans-serif">
+  document.body.innerHTML = `<div style="max-width:520px;margin:80px auto;background:#fff;border-radius:12px;box-shadow:0 2px 12px rgba(0,0,0,.1);padding:24px 28px;font-family:system-ui,sans-serif;overflow-wrap:anywhere">
     <h1 style="font-size:1.2rem">${escHtml(title)}</h1><p>${escHtml(msg)}</p>
     ${ccOrigin ? `<p><a href="${escHtml(ccOrigin)}/" style="display:inline-block;padding:10px 20px;background:#3b3bb3;color:#fff;border-radius:6px;text-decoration:none">結果管理はこちら</a></p>` : ''}
     <p style="color:#555;font-size:.88rem">別のアカウントでログインし直す場合は <a href="/cdn-cgi/access/logout">ログアウト</a> してください。</p></div>`;
@@ -1127,15 +1139,22 @@ function genBlock(title, msg, ccOrigin) {
 function genShowUser(me) {
   const left = me.sessionExpiresAt ? Date.parse(me.sessionExpiresAt) - Date.now() : null;
   const days = left == null ? null : Math.max(0, Math.ceil(left / 86400e3));
+  // ヘッダーの中（タイトルとメニューの間）に置く。固定配置だとメニューのボタンに重なっていた
   const box = document.createElement('div');
   box.id = 'genUserBox';
-  box.style.cssText = 'position:fixed;right:12px;top:8px;z-index:900;font-size:12px;background:rgba(255,255,255,.95);border:1px solid #ddd;border-radius:8px;padding:4px 10px;box-shadow:0 1px 4px rgba(0,0,0,.08)';
+  box.className = 'gen-user';
   const warn = left != null && left <= 7 * 86400e3;
-  box.innerHTML = `${escHtml(me.displayName)}さん` +
-    (warn ? ` <span style="color:${left <= 86400e3 ? '#b00020' : '#a15c00'};font-weight:700">あと${days}日で再ログインが必要です</span> <button type="button" class="btn-outline btn-sm" id="genReloginBtn">今すぐ延長</button>`
-      : (me.sessionExpiresAt ? ` <span style="color:#666">ログイン期限：${escHtml(new Date(me.sessionExpiresAt).toLocaleDateString('ja-JP', { timeZone: 'Asia/Tokyo', month: '2-digit', day: '2-digit' }))} まで</span>` : '')) +
-    ' <a href="/cdn-cgi/access/logout" style="margin-left:6px">ログアウト</a>';
-  document.body.appendChild(box);
+  const who = me.displayName || me.email || '';
+  const full = me.email && me.email !== who ? `${who}（${me.email}）` : who;
+  const exp = me.sessionExpiresAt ? `ログイン期限：${new Date(me.sessionExpiresAt).toLocaleDateString('ja-JP', { timeZone: 'Asia/Tokyo', month: '2-digit', day: '2-digit' })} まで` : '';
+  box.title = full + (exp && !warn ? `\n${exp}` : '');
+  box.innerHTML = `<span class="gen-user-name">${escHtml(who)}</span><span>さん</span>` +
+    (warn ? ` <span class="gen-user-warn" style="color:${left <= 86400e3 ? '#b00020' : '#a15c00'}">あと${days}日で再ログインが必要です</span> <button type="button" class="btn-outline btn-sm" id="genReloginBtn">今すぐ延長</button>`
+      : (exp ? ` <span class="gen-user-exp">${escHtml(exp)}</span>` : '')) +
+    ' <a href="/cdn-cgi/access/logout">ログアウト</a>';
+  const header = document.querySelector('.app-header');
+  const actions = header && header.querySelector('.header-actions');
+  if (actions) header.insertBefore(box, actions); else document.body.appendChild(box);
   const b = document.getElementById('genReloginBtn');
   if (b) b.onclick = genRelogin;
 }
